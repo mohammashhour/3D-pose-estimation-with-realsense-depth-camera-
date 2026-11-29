@@ -21,7 +21,7 @@ depth_scale = depth_sensor.get_depth_scale()
 align = rs.align(rs.stream.color)
 
 # COCO WholeBody skeleton connections
-# Body + face/hands are included in the 133 keypoints
+# Body + face/hands are included in the 17 keypoints
 skeleton = [
     (0, 1), (0, 2),
     (1, 3), (2, 4),
