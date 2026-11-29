@@ -2,25 +2,23 @@ import cv2
 import time
 import numpy as np
 from rtmpose3d import RTMPose3D
+import pyrealsense2 as rs
 
-# Initialize RTMPose3D
-print("Loading RTMPose3D model...")
+model = RTMPose3D.from_pretrained("rbarac/rtmpose3d",device="cuda:0")
 
-model = RTMPose3D.from_pretrained(
-    "rbarac/rtmpose3d",
-    device="cuda:0"
-)
+pipeline = rs.pipeline()
+config = rs.config()
 
-print("Model loaded!")
+config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)  # or rs.stream.depth
+config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 30)
 
-# Open webcam
-cap = cv2.VideoCapture(0)
+profile = pipeline.start(config)
 
-if not cap.isOpened():
-    raise RuntimeError("Could not open webcam")
+# Get depth scale
+depth_sensor = profile.get_device().first_depth_sensor()
+depth_scale = depth_sensor.get_depth_scale()
 
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+align = rs.align(rs.stream.color)
 
 # COCO WholeBody skeleton connections
 # Body + face/hands are included in the 133 keypoints
@@ -33,59 +31,124 @@ skeleton = [
     (5, 11), (6, 12),
     (11, 12),
     (11, 13), (13, 15),
-    (12, 14), (14, 16),
+    (12, 14), (14, 16)
 ]
 
 CONFIDENCE_THRESHOLD = 0.3
 
-prev_time = time.time()
+keypoint_names = [
+    "Nose",
+    "Left Eye",
+    "Right Eye",
+    "Left Ear",
+    "Right Ear",
+    "Left Shoulder",
+    "Right Shoulder",
+    "Left Elbow",
+    "Right Elbow",
+    "Left Wrist",
+    "Right Wrist",
+    "Left Hip",
+    "Right Hip",
+    "Left Knee",
+    "Right Knee",
+    "Left Ankle",
+    "Right Ankle"
+]
 
 while True:
+    color_profile = profile.get_stream(rs.stream.color)
+    intrinsics = color_profile.as_video_stream_profile().get_intrinsics()
+    frames = pipeline.wait_for_frames()
 
-    ret, frame = cap.read()
+    # Align depth to colour
+    aligned_frames = align.process(frames)
 
-    if not ret:
-        break
+    color_frame = aligned_frames.get_color_frame()
+    depth_frame = aligned_frames.get_depth_frame()
 
-    # Mirror webcam image
+    fx = intrinsics.fx  # Focal length X (pixels)
+    fy = intrinsics.fy  # Focal length Y (pixels)
+    cx = intrinsics.ppx  # Principal point X (pixels)
+    cy = intrinsics.ppy  # Principal point Y (pixels)
+
+    def get_pixel_coordinates(x,y):
+        width = depth_frame.get_width()
+        height = depth_frame.get_height()
+        if not (0 <= x < width and 0 <= y < height):
+            return None, None, None
+        z_coordinate = depth_frame.get_distance(x, y)  # Depth in meters
+        if z_coordinate <= 0:
+            return None, None, None
+        x_coordinate = ((x - cx)*z_coordinate) / fx
+        y_coordinate = ((y - cy)*z_coordinate) / fy
+        return x_coordinate, y_coordinate, z_coordinate
+
+    if not color_frame or not depth_frame:
+        continue
+
+    # Convert frames to NumPy arrays
+    frame = np.asanyarray(color_frame.get_data())
+    depth_image = np.asanyarray(depth_frame.get_data())
+
+    # Mirror both images
     frame = cv2.flip(frame, 1)
+    depth_image = cv2.flip(depth_image, 1)
 
     # Run pose estimation
     results = model(frame, return_tensors="np")
 
     keypoints_2d = np.asarray(results["keypoints_2d"])
-    keypoints_3d = np.asarray(results["keypoints_3d"])
     scores = np.asarray(results["scores"])
-
-    print("2D:", keypoints_2d.shape)
-    print("3D:", keypoints_3d.shape)
-    print("Scores:", scores.shape)
 
     if keypoints_2d.size == 0:
         print("No person detected")
-        cv2.imshow("RTMPose3D - Real Time Pose Detection", frame)
+
+        cv2.imshow(
+            "RTMPose3D - RealSense",
+            frame
+        )
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
         continue
 
     keypoints_2d = keypoints_2d.reshape(-1, 133, 2)[:, :17, :]
-    keypoints_3d = keypoints_3d.reshape(-1, 133, 3)[:, :17, :]
     scores = scores.reshape(-1, 133)[:, :17]
 
     # Draw each detected person
     for person_idx in range(keypoints_2d.shape[0]):
 
         points_2d = keypoints_2d[person_idx]
-        points_3d = keypoints_3d[person_idx]
         person_scores = scores[person_idx]
 
         # Draw keypoints
         for i, (x, y) in enumerate(points_2d):
 
+            confidence = person_scores[i]
+
             if person_scores[i] < CONFIDENCE_THRESHOLD:
                 continue
 
             x, y = int(x), int(y)
+            original_x = depth_frame.get_width() - 1 - x
+            x_3d, y_3d, z_3d = get_pixel_coordinates(original_x, y)
+            if z_3d is not None:
+
+                print(
+                    f"{keypoint_names[i]:<16} "
+                    f"Pixel: ({x}, {y}) "
+                    f"3D: ({x_3d:.3f}, {y_3d:.3f}, {z_3d:.3f}) m "
+                    f"Confidence: {confidence:.3f}"
+                )
+
+            else:
+
+                print(
+                    f"{keypoint_names[i]:<16} "
+                    f"Pixel: ({x}, {y}) "
+                    f"3D: Invalid depth "
+                    f"Confidence: {confidence:.3f}"
+                )
 
             cv2.circle(
                 frame,
@@ -115,60 +178,16 @@ while True:
                 2
             )
 
-        # Display some 3D coordinates
-        if len(points_3d) > 0:
-            wrist = points_3d[9]
-
-            cv2.putText(
-                frame,
-                f"Left wrist 3D: {wrist[0]:.2f}, "
-                f"{wrist[1]:.2f}, {wrist[2]:.2f} m",
-                (20, 70),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (0, 255, 255),
-                2
-            )
-
-    # FPS calculation
-    current_time = time.time()
-    fps = 1 / max(current_time - prev_time, 1e-6)
-    prev_time = current_time
-
-    cv2.putText(
-        frame,
-        f"FPS: {fps:.1f}",
-        (20, 35),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0, 255, 0),
-        2
-    )
-
     # Show webcam
-    cv2.imshow("RTMPose3D - Real Time Pose Detection", frame)
+    cv2.imshow(
+            "RTMPose3D - RealSense",
+            frame
+        )
 
     # Quit with Q
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 
 # Cleanup
-cap.release()
+pipeline.stop()
 cv2.destroyAllWindows()
-
-
-"""import cv2
-from rtmpose3d import RTMPose3D
-
-# Initialize model (auto-downloads checkpoints from this repo)
-model = RTMPose3D.from_pretrained('rbarac/rtmpose3d', device='cuda:0')
-
-# Run inference
-image = cv2.imread('person.jpg')
-results = model(image, return_tensors='np')
-
-# Access results
-keypoints_3d = results['keypoints_3d']  # [N, 133, 3] - 3D coords in meters
-keypoints_2d = results['keypoints_2d']  # [N, 133, 2] - pixel coords
-scores = results['scores']              # [N, 133] - confidence [0, 1]
-print(keypoints_3d.shape,keypoints_2d.shape,scores.shape)"""

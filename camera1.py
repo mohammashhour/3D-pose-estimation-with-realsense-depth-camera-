@@ -1,3 +1,4 @@
+"""
 import cv2
 import time
 import numpy as np
@@ -142,7 +143,8 @@ cap.release()
 cv2.destroyAllWindows()
 
 
-"""import cv2
+"""
+import cv2
 from rtmpose3d import RTMPose3D
 
 # Initialize model (auto-downloads checkpoints from this repo)
@@ -156,4 +158,4 @@ results = model(image, return_tensors='np')
 keypoints_3d = results['keypoints_3d']  # [N, 133, 3] - 3D coords in meters
 keypoints_2d = results['keypoints_2d']  # [N, 133, 2] - pixel coords
 scores = results['scores']              # [N, 133] - confidence [0, 1]
-print(keypoints_3d.shape,keypoints_2d.shape,scores.shape)"""
+print(keypoints_3d.shape,keypoints_2d.shape,scores.shape)
